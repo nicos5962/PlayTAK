@@ -1,20 +1,23 @@
 package Plugins::PlayTAK::Importer;
 
+# Loaded by the scanner (install.xml <importmodule>) and by Plugin.pm in the server:
+# both processes need to know that .tak files are read by Plugins::PlayTAK::Formats::TAK.
+
 use strict;
 use warnings;
 
-use Plugins::PlayTAK::Register;
+use Slim::Formats;
 
-sub initPlugin {
-    my $class = shift;
+use constant HANDLER => 'Plugins::PlayTAK::Formats::TAK';
 
-    Plugins::PlayTAK::Register->registerFormatHandler();
+sub register {
+    Slim::Formats->init();
+    $Slim::Formats::tagClasses{tak} = HANDLER;
     return 1;
 }
 
-sub startScan {
-    my $class = shift;
-    return;
-}
+sub initPlugin { register() }
+
+sub startScan { return }
 
 1;

@@ -6,21 +6,19 @@ use warnings;
 use base qw(Slim::Plugin::Base);
 
 use Slim::Utils::Log;
-use Plugins::PlayTAK::Register;
+use Plugins::PlayTAK::Importer;
 
 my $log = Slim::Utils::Log->addLogCategory({
     category     => 'plugin.playtak',
-    defaultLevel => 'INFO',
+    defaultLevel => 'WARN',
     description  => 'PLUGIN_PLAYTAK',
 });
 
 sub initPlugin {
     my $class = shift;
 
-    my $version = $class->_pluginDataFor('version') || 'unknown';
-    $log->info("Initializing PlayTAK plugin $version");
-
-    Plugins::PlayTAK::Register->registerFormatHandler();
+    Plugins::PlayTAK::Importer->register();
+    $log->info('PlayTAK ' . ($class->_pluginDataFor('version') || '') . ': tak handler registered');
 
     $class->SUPER::initPlugin(@_);
 }

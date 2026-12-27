@@ -1,140 +1,149 @@
 package Plugins::PlayTAK::Formats::TAK;
 
-# TAK is not supported by Audio::Scan. The APEv2 tags are read by scanning the
-# file as mp3 (which also reads APEv2 tags), the audio properties come from
-# ffprobe. An external album id is set from the Discogs release id so that
-# different releases of the same album / artist are not merged into one album.
+# Tag reader for TAK files.
+# - Tags: the APEv2 tag at the end of the file, read here (Audio::Scan does not know TAK), else the tags
+#   ffprobe finds (ID3), then the core APE mapping (TRACK -> TRACKNUM, ALBUM ARTIST -> ALBUMARTIST, ...).
+# - Audio properties: ffprobe; the length is exact (samples / sample rate).
+# No findFrameBoundaries: cue sheet tracks are cut by time when ffmpeg decodes (custom-convert.conf).
 
 use strict;
 use warnings;
 use base qw(Slim::Formats);
 
-use Audio::Scan;
 use JSON::XS qw(decode_json);
 
 use Slim::Formats::APE;
 use Slim::Utils::Log;
 use Slim::Utils::Misc;
+use Slim::Utils::Unicode;
 
 my $log = logger('plugin.playtak');
 
-# Applied on top of the core APE mapping (Slim::Formats::APE::doTagMapping).
-# A mapping never overwrites a value that is already present.
-my %tagMapping = (
-    'ALBUM_ARTIST'      => 'ALBUMARTIST',
-    'ALBUM ARTIST SORT' => 'ALBUMARTISTSORT',
-    'ALBUMARTIST_SORT'  => 'ALBUMARTISTSORT',
-    'UNSYNCEDLYRICS'    => 'LYRICS',
-    'UNSYNCED LYRICS'   => 'LYRICS',
-    'RELEASEDATE'       => 'YEAR',
-);
-
-# Normalized names (upper case, letters and digits only) of the tags holding
-# the Discogs release id, in order of preference.
-my @extIdNames = qw(DISCOGSRELEASEID DISCOGSID DISCOGSRELEASE);
-
-# Names under which taggers store the disc number, the number of discs and the
-# disc title, in order of preference. Core only knows DISCNUMBER and DISCSUBTITLE.
-my @discNumberKeys = ('DISCNUMBER', 'DISC', 'DISC NUMBER', 'DISC_NUMBER');
-my @discTotalKeys  = ('DISCTOTAL', 'TOTALDISCS', 'DISC_TOTAL', 'DISC TOTAL', 'DISCC');
-my @discTitleKeys  = (
-    'DISCSUBTITLE', 'DISC SUBTITLE', 'DISC_SUBTITLE',
-    'DISCTITLE', 'DISC TITLE', 'DISC_TITLE', 'SETSUBTITLE', 'SET SUBTITLE',
-);
-
-# Bit depth by ffprobe sample format.
-my %sampleSize = (
-    u8  => 8,  s16  => 16, s32  => 32, flt  => 32, dbl  => 64,
-    u8p => 8,  s16p => 16, s32p => 32, fltp => 32, dblp => 64,
-    s64 => 64, s64p => 64,
-);
+use constant HAS_HEADER => 0x80000000;
 
 sub getTag {
-    my ($class, $file, $anchor) = @_;
+    my ($class, $file) = @_;
     return {} unless $file;
 
-    my $probe = _probe($file) or return;
+    my $probe  = _probe($file) or return;
+    my $stream = ($probe->{streams} || [])->[0] || {};
+    my $rate   = $stream->{sample_rate} || 0;
+    my $secs   = $rate && $stream->{duration_ts} ? $stream->{duration_ts} / $rate
+               : ($stream->{duration} || ($probe->{format} || {})->{duration} || 0);
 
-    my $format = $probe->{format} || {};
-    my $stream = $probe->{streams} && $probe->{streams}->[0];
-    my $secs   = $format->{duration} || ($stream && $stream->{duration});
-
-    unless ($stream && $stream->{sample_rate} && $secs) {
-        $log->warn("PlayTAK: no audio properties found for $file");
+    unless ($rate && $secs) {
+        $log->warn("no audio properties found for $file");
         return;
     }
 
     my $tags = _readApeTags($file);
 
-    # ffprobe only fills the gaps
-    my $probeTags = $format->{tags} || {};
-
-    for my $key (keys %$probeTags) {
-        my $value = $probeTags->{$key};
-        next unless defined $value && length $value;
-
-        $tags->{ uc $key } //= $value;
+    # no APEv2 tag (e.g. ID3): the tags ffprobe found
+    unless (%$tags) {
+        my $found = ($probe->{format} || {})->{tags} || {};
+        $tags->{ uc $_ } = $found->{$_} for grep { length($found->{$_} // '') } keys %$found;
+        $tags->{'ALBUM ARTIST'} //= delete $tags->{ALBUM_ARTIST} if exists $tags->{ALBUM_ARTIST};
     }
 
     my $size = -s $file;
-
     $tags->{SIZE}         = $size;
     $tags->{OFFSET}       = 0;
     $tags->{SECS}         = $secs + 0;
-    $tags->{RATE}         = $stream->{sample_rate} + 0;
+    $tags->{RATE}         = $rate + 0;
     $tags->{CHANNELS}     = $stream->{channels} + 0 if $stream->{channels};
-    $tags->{SAMPLESIZE}   = _sampleSize($stream);
-    $tags->{BITRATE}      = int($stream->{bit_rate} || $format->{bit_rate} || $size * 8 / $tags->{SECS});
+    $tags->{SAMPLESIZE}   = ($stream->{bits_per_raw_sample} || 16) + 0;
+    $tags->{BITRATE}      = int($size * 8 / $secs);
     $tags->{LOSSLESS}     = 1;
     $tags->{CONTENT_TYPE} = 'tak';
 
-    main::DEBUGLOG && $log->is_debug && $log->debug("PlayTAK: raw disc tags of $file: " . _discTags($tags));
-
-    # before the core mapping, which would overwrite DISC with DISCNUMBER
-    $class->_mapDisc($tags);
+    # "1/14" and "1/2": keep the number, the total goes to its own field
+    if (defined $tags->{TRACK} && !ref $tags->{TRACK} && $tags->{TRACK} =~ m{^\s*(\d+)\s*/\s*(\d+)}) {
+        $tags->{TRACK} = $1;
+        $tags->{TRACKTOTAL} //= $2;
+    }
+    if (defined $tags->{DISC} && !ref $tags->{DISC} && $tags->{DISC} =~ m{^\s*(\d+)\s*/\s*(\d+)}) {
+        $tags->{DISCNUMBER} //= $1;
+        $tags->{DISCC}      //= $2;
+        delete $tags->{DISC};
+    }
 
     Slim::Formats::APE->doTagMapping($tags);
-
-    $class->_mapExtraTags($tags);
-    $class->_setExtId($tags);
-
-    main::DEBUGLOG && $log->is_debug && $log->debug("PlayTAK: disc tags of $file: " . _discTags($tags));
 
     return $tags;
 }
 
-# Cover art from the APEv2 tag
 sub getCoverArt {
     my ($class, $file) = @_;
     return unless $file;
 
     local $ENV{AUDIO_SCAN_NO_ARTWORK} = 0;
-
     return _readApeTags($file)->{'COVER ART (FRONT)'};
 }
 
-sub canSeek { 1 }
-
-# APEv2 keys are case insensitive: work with upper case names only.
+# {UPPER CASE KEY => value}; a multi-valued text item (values separated by NUL) is an array.
+# Binary items: only the front cover is kept (its data, without the file name before it).
 sub _readApeTags {
     my ($file) = @_;
-
-    open my $fh, '<:raw', $file or do {
-        $log->warn("PlayTAK: could not open $file: $!");
-        return {};
-    };
-
-    my $s = eval { Audio::Scan->scan_fh(mp3 => $fh) };
-
-    $log->warn("PlayTAK: Audio::Scan failed for $file: $@") if $@;
-
-    close $fh;
-
-    my $found = $s && $s->{tags} ? $s->{tags} : {};
     my %tags;
 
-    for my $key (keys %$found) {
-        $tags{ uc $key } //= $found->{$key};
+    open my $fh, '<:raw', $file or do {
+        $log->warn("could not open $file: $!");
+        return \%tags;
+    };
+
+    my $size = -s $fh;
+    my $footer;
+
+    # the footer is the last 32 bytes, or comes before an ID3v1 tag
+    for my $end ($size, $size - 128) {
+        next if $end < 32;
+        seek $fh, $end - 32, 0;
+        read $fh, my $buf, 32;
+        if (substr($buf, 0, 8) eq 'APETAGEX') {
+            $footer = [$end, $buf];
+            last;
+        }
+    }
+
+    unless ($footer) {
+        close $fh;
+        return \%tags;
+    }
+
+    my ($end, $buf) = @$footer;
+    my ($version, $length, $count) = unpack('V V V', substr($buf, 8, 12));
+
+    if ($length < 32 || $length > $end) {
+        $log->warn("bad APEv2 footer in $file");
+        close $fh;
+        return \%tags;
+    }
+
+    seek $fh, $end - $length, 0;
+    read $fh, my $data, $length - 32;
+    close $fh;
+
+    my $at = 0;
+    for (1 .. $count) {
+        last if $at + 8 > length $data;
+        my ($n, $flags) = unpack('V V', substr($data, $at, 8));
+        my $zero = index($data, "\0", $at + 8);
+        last if $zero < 0;
+
+        my $key   = uc substr($data, $at + 8, $zero - $at - 8);
+        my $value = substr($data, $zero + 1, $n);
+        $at = $zero + 1 + $n;
+
+        if (($flags >> 1 & 3) == 1) {    # binary
+            next unless $key eq 'COVER ART (FRONT)';
+            $value =~ s/^[^\0]*\0//;
+            $tags{$key} = $ENV{AUDIO_SCAN_NO_ARTWORK} ? length $value : $value;
+            next;
+        }
+
+        my @values = grep { length } map { Slim::Utils::Unicode::utf8decode($_) } split /\0/, $value;
+        next unless @values;
+        $tags{$key} = @values > 1 ? \@values : $values[0];
     }
 
     return \%tags;
@@ -144,151 +153,19 @@ sub _probe {
     my ($file) = @_;
 
     my $ffprobe = Slim::Utils::Misc::findbin('ffprobe') || 'ffprobe';
-
-    my @cmd = (
-        $ffprobe, qw(-v quiet -print_format json -show_format -show_streams -select_streams a), $file,
-    );
-
-    unshift @cmd, '/usr/bin/timeout', '15' if -x '/usr/bin/timeout';
+    my @cmd = ($ffprobe, qw(-v quiet -print_format json -show_format -show_streams -select_streams a:0), $file);
+    unshift @cmd, '/usr/bin/timeout', '30' if -x '/usr/bin/timeout';
 
     open my $ph, '-|', @cmd or do {
-        $log->warn("PlayTAK: could not run ffprobe for $file: $!");
+        $log->warn("could not run ffprobe for $file: $!");
         return;
     };
-
     my $json = do { local $/; <$ph> };
-
     close $ph;
 
-    unless (defined $json && length $json) {
-        $log->warn("PlayTAK: ffprobe returned nothing for $file");
-        return;
-    }
-
-    my $probe = eval { decode_json($json) };
-
-    unless ($probe) {
-        $log->warn("PlayTAK: failed to decode ffprobe output for $file: $@");
-        return;
-    }
-
+    my $probe = eval { decode_json($json // '') };
+    $log->warn("no ffprobe result for $file") unless $probe;
     return $probe;
-}
-
-sub _sampleSize {
-    my ($stream) = @_;
-
-    my $bits = $stream->{bits_per_raw_sample} || $stream->{bits_per_sample};
-
-    return $bits + 0 if $bits;
-
-    return $sampleSize{ $stream->{sample_fmt} // '' } || 16;
-}
-
-sub _mapExtraTags {
-    my ($class, $tags) = @_;
-
-    while (my ($old, $new) = each %tagMapping) {
-        next unless exists $tags->{$old};
-
-        my $value = delete $tags->{$old};
-        $tags->{$new} = $value unless defined $tags->{$new};
-    }
-
-    # TRACK=3/12
-    if (defined $tags->{TRACKNUM} && $tags->{TRACKNUM} =~ m{^\s*(\d+)\s*/}) {
-        $tags->{TRACKNUM} = $1;
-    }
-}
-
-# Sets DISC, DISCC and DISCSUBTITLE the way the server expects them: plain
-# numbers (core drops anything else, and disc 0), first value only.
-sub _mapDisc {
-    my ($class, $tags) = @_;
-
-    my $disc  = _takeFirst($tags, @discNumberKeys);
-    my $discc = _takeFirst($tags, @discTotalKeys);
-    my $title = _takeFirst($tags, @discTitleKeys);
-
-    if (defined $disc) {
-        # 1/2, 1-2, 1 of 2: a number of discs in its own tag wins
-        if ($disc =~ m{(\d+)\s*(?:/|-|of)\s*(\d+)}i) {
-            ($disc, $discc) = ($1, $discc // $2);
-        }
-        # Disc 2, 02
-        elsif ($disc =~ /(\d+)/) {
-            $disc = $1;
-        }
-        else {
-            undef $disc;
-        }
-    }
-
-    $discc = $1 if defined $discc && $discc =~ /(\d+)/;
-
-    $tags->{DISC}         = $disc + 0  if $disc;
-    $tags->{DISCC}        = $discc + 0 if $discc;
-    $tags->{DISCSUBTITLE} = $title     if defined $title;
-}
-
-# Removes the tags and returns the first value that is not empty.
-sub _takeFirst {
-    my ($tags, @keys) = @_;
-
-    my $found;
-
-    for my $key (@keys) {
-        next unless exists $tags->{$key};
-
-        my $values = delete $tags->{$key};
-
-        for my $value (ref $values eq 'ARRAY' ? @$values : $values) {
-            next if !defined $value || ref $value;
-
-            (my $trimmed = $value) =~ s/^\s+|\s+$//g;
-
-            $found //= $trimmed if length $trimmed;
-        }
-    }
-
-    return $found;
-}
-
-sub _discTags {
-    my ($tags) = @_;
-
-    return join ', ', map {
-        my $value = $tags->{$_};
-        "$_=" . (ref $value eq 'ARRAY' ? '[' . join('|', @$value) . ']' : $value // '');
-    } sort grep { /DISC|^SET/ } keys %$tags;
-}
-
-sub _setExtId {
-    my ($class, $tags) = @_;
-
-    return if $tags->{ALBUM_EXTID};
-
-    my %byName;
-
-    for my $key (keys %$tags) {
-        (my $name = uc $key) =~ s/[^A-Z0-9]//g;
-
-        $byName{$name} //= $tags->{$key};
-    }
-
-    for my $name (@extIdNames) {
-        my $value = $byName{$name};
-        $value = $value->[0] if ref $value eq 'ARRAY';
-
-        next if !defined $value || ref $value;
-
-        $value =~ s/^\s+|\s+$//g;
-
-        if (length $value) {
-            $tags->{ALBUM_EXTID} = $value;
-            return;
-        }
-    }
 }
 
 1;

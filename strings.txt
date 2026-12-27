@@ -4,7 +4,7 @@ PLUGIN_PLAYTAK
 	EN	Play TAK
 
 PLUGIN_PLAYTAK_DESC
-	EN	Play Tom's lossless Audio Kompressor (TAK) files, with the Discogs release id as album id and scanner-safe registration
+	EN	Add support for Tom's lossless Audio Kompressor (TAK) files
 
 TAK
 	EN	TAK
